@@ -1,4 +1,4 @@
-// BTC scalp race bot, iteration 3: dip-accumulated core + paced filler.
+// BTC scalp race bot, iteration 5: dip-accumulated core (z=-2.8) + paced filler.
 //
 // Design: instead of buying the drift from bar zero, the core is only
 // accumulated when price is statistically stretched below its 60-bar mean
@@ -14,7 +14,7 @@
 
 import { runBars, type OrderInput } from './vendor/makefun-bars.ts';
 
-const Z_ENTRY = -2.2;
+const Z_ENTRY = -2.8;
 const Z_WINDOW = 60;
 const TRAIL = 0.012;
 const COOLDOWN = 20;
