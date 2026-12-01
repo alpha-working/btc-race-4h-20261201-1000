@@ -74,8 +74,10 @@ await runBars({
       }
     }
 
-    // Sliced core entry (also tops up if a slice was rejected).
-    if ((slices < RAMP_SLICES || (scored < 30 && exposure < 0.9)) && exposure < 0.985) {
+    // Sliced core entry (also tops up if a slice was rejected). The top-up
+    // must not run while a pair buyback is pending: it would spend the
+    // buyback cash and stall the pair schedule.
+    if (!pendingBuy && (slices < RAMP_SLICES || (scored < 30 && exposure < 0.9)) && exposure < 0.985) {
       if (state.cash >= minNotional) {
         slices++;
         return [{ side: 'buy', symbol: sym, notional_quote_units: minNotional, max_slippage_bps: MAX_SLIPPAGE_BPS }];
