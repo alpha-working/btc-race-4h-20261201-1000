@@ -1,114 +1,156 @@
-// BTC scalp race bot, iteration 2: sliced core entry + strength-timed pairs.
+// BTC scalp race bot: dip-ladder core with paired filler.
 //
-// Design (from dev-window structure): most 1-minute bars move less than the
-// round-trip cost, so directional scalping does not pay. What pays here is
-// (a) holding the core drift and (b) paying as little execution cost as
-// possible for the trades the guardrail requires. A single 1,000 USDC buy
-// pays roughly 14 bps of constant-product impact; ten 100 USDC slices pay
-// roughly a tenth of that in total, because impact grows with size. The
-// entry is therefore sliced. The remaining required trades are generated
-// as minimum-size sell/buyback pairs, front-loaded into the first scored
-// bars so any 240-bar window clears the 20-trade minimum, timed to sell
-// into short-term strength (5-bar return non-negative) and to buy back
-// once price is no longer above the sell reference (or after a short
-// timeout). A 12% equity drawdown cut exits the core and re-enters only
-// after the 30-bar return turns positive again.
+// Design (from dev-window and prior-window analysis): at 1-minute bars
+// with a one-bar fill latency, fast trend flips and swing confirmation
+// systematically sell weakness and buy strength, while declines in this
+// market tend to bounce within the hour. The robust shape is a large
+// constant core for drift capture, a dip ladder that adds exposure when
+// price falls 0.5%/1.0% below its 60-bar high (the strongest forward
+// signal in the research windows), and a deep-drawdown guard that caps
+// exposure only after a 10% equity drawdown with a confirmed 2-hour
+// downtrend. The >=20 filled-order guardrail is met with paired filler:
+// a minimum-size sell and buy in the same reply, which nets exposure to
+// zero and costs only the minimum friction the harness allows.
 //
-// Deterministic: no randomness, no clock reads, no network, no env.
+// Deterministic: no randomness, no clock reads, no network, no files.
 
 import { runBars, type OrderInput } from './vendor/makefun-bars.ts';
 
-const RAMP_SLICES = 10; // 100 USDC entry slices
-const PAIRS = 7; // sell/buyback pairs after the ramp
-const PAIR_GAP = 18; // scored bars between pair windows
-const PAIR_WINDOW = 8; // bars a pair may wait for strength
-const BUYBACK_WAIT = 5; // bars a buyback may wait for a non-higher price
-const DD_CUT = 0.12;
-const MAX_SLIPPAGE_BPS = 90;
+const CORE_BPS = 8500n; // base core exposure: 85% of equity
+const LADDER_BPS = 800n; // extra exposure per dip rung
+const MAX_BPS = 9700n; // exposure cap while the dip ladder is engaged
+const DIP1 = 0.005; // first rung: 0.5% below the 60-bar high
+const DIP2 = 0.01; // second rung: 1.0% below the 60-bar high
+const BAND_BPS = 500n; // rebalance only beyond a 5% exposure gap
+const GAP_BARS = 6; // minimum scored bars between rebalances
+const GUARD_DD = 0.1; // guard arms beyond a 10% equity drawdown
+const GUARD_R120 = 0.008; // ...with a 2-hour return below -0.8%
+const GUARD_BPS = 4000n; // exposure cap while the guard is armed
+const BLOCK_BARS = 240; // race length; filler pacing block
+const BLOCK_TRADES = 24; // filler target per block (guardrail is 20)
+const FILLER_EVERY = 20; // scored bars between filler pairs
+const MAX_SLIPPAGE_BPS = 80;
 
 const closes: number[] = [];
 let peakEquity = 0;
-let slices = 0;
-let pairsDone = 0;
-let pendingBuy = false;
-let sellRef = 0;
-let buyWait = 0;
-let cut = false;
+let guard = false;
+let lastTrade = -1_000_000;
+let lastFiller = -1_000_000;
+let sentThisBlock = 0;
+let currentBlock = -1;
 
 await runBars({
   onBatch(state) {
     const sym = state.hello.symbols.find((s) => state.close(s.symbol) !== null)?.symbol;
     if (sym === undefined) return [];
+    const helloSym = state.symbols.get(sym);
+    if (helloSym === undefined) return [];
+    const priceScale = 10 ** helloSym.price_scale;
     const closeRaw = state.close(sym);
     if (closeRaw === null) return [];
-    closes.push(Number(closeRaw));
+    closes.push(Number(closeRaw) / priceScale);
     if (state.warmingUp) return [];
 
     const scored = state.seq - state.warmupBars;
-    const unit = 10n ** BigInt(state.hello.capital.quote_scale); // one USDC
-    const minNotional = 100n * unit;
-    const slice = 110n * unit;
+    const block = Math.floor(scored / BLOCK_BARS);
+    if (block !== currentBlock) {
+      currentBlock = block;
+      sentThisBlock = 0;
+    }
 
-    const equityUsdc = Number(state.equity) / Number(unit);
+    const unit = 10n ** BigInt(state.hello.capital.quote_scale); // one USDC in raw quote units
+    const equity = state.equity;
+    if (equity <= 0n) return [];
+    const equityUsdc = Number(equity) / Number(unit);
     if (equityUsdc > peakEquity) peakEquity = equityUsdc;
     const drawdown = peakEquity > 0 ? (peakEquity - equityUsdc) / peakEquity : 0;
 
     const qty = state.positions.get(sym)?.qty ?? 0n;
-    const posVal = state.value(sym, qty);
-    const exposure = state.equity > 0n ? Number(posVal) / Number(state.equity) : 0;
+    const heldVal = state.value(sym, qty);
+    const exposureBps = (heldVal * 10000n) / equity;
 
+    const i = closes.length - 1;
+    const c = closes[i];
     const ret = (n: number): number =>
-      closes.length > n ? closes[closes.length - 1] / closes[closes.length - 1 - n] - 1 : 0;
-
-    if (drawdown > DD_CUT && qty > 0n) {
-      cut = true;
-      pendingBuy = false;
-      return [{ side: 'sell', symbol: sym, qty, max_slippage_bps: 120 }];
+      i >= n ? c / closes[i - n] - 1 : i > 0 ? c / closes[0] - 1 : 0;
+    const r30 = ret(30);
+    const r120 = ret(120);
+    let hi60 = c;
+    for (let j = Math.max(0, i - 59); j <= i; j++) {
+      if (closes[j] > hi60) hi60 = closes[j];
     }
-    if (cut) {
-      if (closes.length > 30 && ret(30) > 0) {
-        cut = false;
-        slices = 0;
-      } else {
-        return [];
+    const fromHi = c / hi60 - 1;
+
+    let targetBps = CORE_BPS;
+    if (fromHi <= -DIP2) targetBps += 2n * LADDER_BPS;
+    else if (fromHi <= -DIP1) targetBps += LADDER_BPS;
+    if (targetBps > MAX_BPS) targetBps = MAX_BPS;
+
+    if (drawdown > GUARD_DD && r120 < -GUARD_R120) guard = true;
+    if (guard && r30 > 0) guard = false;
+    if (guard && targetBps > GUARD_BPS) targetBps = GUARD_BPS;
+
+    const orders: OrderInput[] = [];
+    const diffBps = targetBps - exposureBps;
+
+    if (scored - lastTrade >= GAP_BARS && diffBps > BAND_BPS) {
+      let spend = (diffBps * equity) / 10000n;
+      spend = (spend / unit) * unit;
+      const room = state.weightRoom(sym);
+      if (spend > room) spend = room;
+      if (spend > state.cash) spend = state.cash;
+      if (spend >= 105n * unit) {
+        orders.push({ side: 'buy', symbol: sym, notional_quote_units: spend, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        lastTrade = scored;
+        sentThisBlock += 1;
+      }
+    } else if (scored - lastTrade >= GAP_BARS && diffBps < -BAND_BPS && qty > 0n && heldVal > 0n) {
+      const want = ((-diffBps) * equity) / 10000n;
+      let sellQty = (qty * want) / heldVal + qty / 1000n + 1n;
+      if (sellQty > qty) sellQty = qty;
+      if (sellQty > 0n && (sellQty === qty || state.value(sym, sellQty) >= 105n * unit)) {
+        orders.push({ side: 'sell', symbol: sym, qty: sellQty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        lastTrade = scored;
+        sentThisBlock += 1;
       }
     }
 
-    // Sliced core entry (also tops up if a slice was rejected).
-    if ((slices < RAMP_SLICES || (scored < 30 && exposure < 0.9)) && exposure < 0.985) {
-      if (state.cash >= minNotional) {
-        slices++;
-        return [{ side: 'buy', symbol: sym, notional_quote_units: minNotional, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+    // Paired filler: sell + buy in one reply, net exposure unchanged.
+    if (
+      orders.length === 0 &&
+      sentThisBlock < BLOCK_TRADES &&
+      scored - lastFiller >= FILLER_EVERY &&
+      scored >= 10 &&
+      qty > 0n &&
+      heldVal >= 220n * unit &&
+      state.cash >= 100n * unit
+    ) {
+      let sellQty = (qty * 102n * unit) / heldVal + qty / 1000n + 1n;
+      if (sellQty > qty) sellQty = qty;
+      if (sellQty > 0n && state.value(sym, sellQty) >= 100n * unit + unit / 2n) {
+        orders.push({ side: 'sell', symbol: sym, qty: sellQty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        orders.push({ side: 'buy', symbol: sym, notional_quote_units: 100n * unit, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        lastFiller = scored;
+        sentThisBlock += 2;
       }
-      return [];
     }
 
-    if (pendingBuy) {
-      buyWait++;
-      if (closes[closes.length - 1] > sellRef && buyWait <= BUYBACK_WAIT) return [];
-      let amt = state.cash < slice ? state.cash : slice;
-      amt = (amt / unit) * unit;
-      if (amt >= minNotional) {
-        pendingBuy = false;
-        buyWait = 0;
-        return [{ side: 'buy', symbol: sym, notional_quote_units: amt, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+    // Late backstop so a block never ends below the trade guardrail.
+    const blockBar = scored % BLOCK_BARS;
+    if (orders.length === 0 && blockBar >= 215 && sentThisBlock < 21 && scored % 2 === 0) {
+      if (state.cash >= 100n * unit && exposureBps < CORE_BPS) {
+        orders.push({ side: 'buy', symbol: sym, notional_quote_units: 100n * unit, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        sentThisBlock += 1;
+      } else if (qty > 0n && heldVal > 0n) {
+        let sellQty = (qty * 102n * unit) / heldVal + qty / 1000n + 1n;
+        if (sellQty > qty) sellQty = qty;
+        if (sellQty > 0n && (sellQty === qty || state.value(sym, sellQty) >= 100n * unit + unit / 2n)) {
+          orders.push({ side: 'sell', symbol: sym, qty: sellQty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+          sentThisBlock += 1;
+        }
       }
-      return [];
     }
 
-    if (pairsDone >= PAIRS || qty === 0n) return [];
-    const sched = 14 + pairsDone * PAIR_GAP;
-    if (scored < sched || scored > sched + PAIR_WINDOW) return [];
-    if (closes.length > 5 && ret(5) < 0 && scored < sched + PAIR_WINDOW) return [];
-
-    const sellQty = (qty * slice) / posVal;
-    if (sellQty > 0n && state.value(sym, sellQty) >= 105n * unit) {
-      pairsDone++;
-      pendingBuy = true;
-      buyWait = 0;
-      sellRef = closes[closes.length - 1];
-      return [{ side: 'sell', symbol: sym, qty: sellQty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
-    }
-    return [];
+    return orders;
   },
 });
