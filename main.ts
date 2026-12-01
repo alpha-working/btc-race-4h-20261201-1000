@@ -72,14 +72,18 @@ await runBars({
     }
 
     if (scored - lastChurnScored >= CHURN_EVERY) {
-      if (!trimmed && posVal >= tranche * 2n) {
-        const sellQty = (qty * tranche) / posVal;
+      // Rebalance by actual position value (self-correcting after a rejected
+      // fill). Tranches are 130 USDC so a sell still clears the 100 USDC
+      // minimum notional at the next bar's open.
+      const rebalance = tranche + (tranche * 30n) / 100n;
+      if (posVal >= target - tranche / 2n && posVal >= rebalance * 2n) {
+        const sellQty = (qty * rebalance) / posVal;
         if (sellQty > 0n) {
           orders.push({ side: 'sell', symbol: sym, qty: sellQty, max_slippage_bps: MAX_SLIPPAGE_BPS });
           trimmed = true;
         }
-      } else if (trimmed && state.cash >= tranche) {
-        orders.push({ side: 'buy', symbol: sym, notional_quote_units: tranche, max_slippage_bps: MAX_SLIPPAGE_BPS });
+      } else if (state.cash >= rebalance) {
+        orders.push({ side: 'buy', symbol: sym, notional_quote_units: rebalance, max_slippage_bps: MAX_SLIPPAGE_BPS });
         trimmed = false;
       }
       lastChurnScored = scored;
